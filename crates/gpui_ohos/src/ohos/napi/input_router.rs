@@ -1,0 +1,701 @@
+//! 输入归一：触摸流与鼠标流共用一条 ArkUI 事件通道，这里丢掉重复的事件、补齐长按与缺失
+//! 的抬起，只有真的交给后端的路径才请求一帧。状态住在 surface 登记表的 SurfaceContext
+//! 里，那把锁不能跨过后端的函数指针，所以每个分支出了锁才调后端。
+
+use std::ffi::{CStr, CString};
+use std::os::raw::{c_char, c_void};
+use std::sync::LazyLock;
+use std::time::Duration;
+
+use super::arkui;
+use super::backend;
+use super::drop;
+use super::ndk;
+use super::probe;
+use super::surface::{self, SurfaceContext, TouchIntent};
+use super::{frame, log};
+use crate::ohos::events::HostEvent;
+use crate::ohos::rate_limit::RateLimit;
+
+/// 事件里的窗口 id。空 id 说明调用点拿错了，记一行并放弃发送。
+fn window_of(id: *const c_char) -> Option<String> {
+    if id.is_null() {
+        return None;
+    }
+    // SAFETY: 调用点给的是本进程里一个 NUL 结尾的 C 字符串，调用期间一直活着。
+    let Some(text) = unsafe { CStr::from_ptr(id) }.to_str().ok() else {
+        return None;
+    };
+    if text.is_empty() {
+        log::warn(log::Component::Surface, "input: an event carries no window id");
+        return None;
+    }
+    Some(text.to_string())
+}
+
+/// ArkUI 节点拿到或失去焦点。
+pub fn send_focus(id: *const c_char, focused: bool) {
+    let Some(window) = window_of(id) else {
+        return;
+    };
+    crate::ohos::events::post_event(HostEvent::NodeFocus { window, focused });
+}
+
+/// 指针进入或离开窗口。
+pub fn send_hover(id: *const c_char, hovered: bool) {
+    let Some(window) = window_of(id) else {
+        return;
+    };
+    crate::ohos::events::post_event(HostEvent::Hover { window, hovered });
+}
+
+struct Target {
+    context: *mut SurfaceContext,
+    id: CString,
+}
+
+impl Target {
+    /// 事件带来的上下文地址先过 known()：节点的寿命可能超过登记时拿到的上下文。
+    fn open(candidate: *mut c_void) -> Option<Target> {
+        let context = surface::known(candidate);
+        if context.is_null() {
+            return None;
+        }
+        // id 是上下文里的 C 字符串，事件处理期间它一定还在。
+        let id = surface::with(context, |state| state.id.clone())?;
+        Some(Target { context, id })
+    }
+
+    fn id(&self) -> &CStr {
+        self.id.as_c_str()
+    }
+
+    fn with<R>(&self, body: impl FnOnce(&mut SurfaceContext) -> R) -> Option<R> {
+        surface::with(self.context, body)
+    }
+}
+
+/// 拖动时移动事件成批到达（实测每批 40 条），而这个位置的每一行都是输入线程上一次同步的
+/// hilog 调用，所以限频到每秒一行。
+const MOUSE_REPORT_WINDOW: Duration = Duration::from_millis(1000);
+
+struct Input {
+    mouse_report: RateLimit,
+}
+
+static INPUT: LazyLock<Input> = LazyLock::new(|| Input {
+    mouse_report: RateLimit::new(MOUSE_REPORT_WINDOW),
+});
+
+fn state() -> &'static Input {
+    &INPUT
+}
+
+/// 手指移动多远才算这条触摸是想滚动，逻辑像素。比它小的位移当抖动。
+const TOUCH_SCROLL_SLOP: f32 = 8.0;
+
+/// 按住多久算长按，纳秒。
+const TOUCH_LONG_PRESS_NS: i64 = 500_000_000;
+
+/// 滚动增量的阶段：0 开始、1 更新、2 结束。与后端 ohos_gpui_scroll 的约定一致。
+const SCROLL_PHASE_BEGIN: i32 = 0;
+const SCROLL_PHASE_UPDATE: i32 = 1;
+const SCROLL_PHASE_END: i32 = 2;
+
+/// 触摸路径发给后端的按键固定是 1（左键）：这条路径本来就不带按键。
+const TOUCH_BUTTON: u32 = 1;
+
+/// 单调时钟的纳秒。
+///
+/// 取绝对时刻，不用某个 Instant 的相对值：这份值要交给探针去减 ArkUI 报的设备时刻。
+fn now_ns() -> i64 {
+    probe::monotonic_ns()
+}
+
+/// 被丢掉的一次输入也要留下痕迹，而事件是成串来的：间隔由窗口自己的限频器决定。
+fn log_dropped(
+    target: &Target,
+    event_type: ndk::ArkUI_NodeEventType,
+    action: i32,
+    button: u32,
+    tool: i32,
+    held: bool,
+) {
+    let Some((allowed, hovered)) =
+        target.with(|state| (state.dropped_input.allow(), state.hovered))
+    else {
+        return;
+    };
+    if !allowed {
+        return;
+    }
+    log::info(
+        log::Component::Input,
+        &format!(
+            "dropped id={} type={} action={action} button={button} tool={tool} hover={} held={}",
+            target.id().to_string_lossy(),
+            event_type as i32,
+            match hovered {
+                None => "unset",
+                Some(true) => "inside",
+                Some(false) => "outside",
+            },
+            if held { 1 } else { 0 }
+        ),
+    );
+}
+
+/// 事件是不是鼠标伪装的触摸：一次物理鼠标点击也以触摸流到达，两条都分发就会按下一次、
+/// 抬起两次，编辑器的拖拽断言就是因此触发的。
+fn is_mouse_disguised(source: i32, tool: i32) -> bool {
+    source == ndk::INKSTONE_INPUT_SOURCE_MOUSE as i32
+        || tool == ndk::INKSTONE_INPUT_TOOL_MOUSE as i32
+        || tool == ndk::INKSTONE_INPUT_TOOL_TOUCHPAD as i32
+}
+
+/// 一批移动事件里被系统合掉的那几个原始点：有多少个、跨度多长。
+///
+/// 只统计合掉了多少、跨度多长：送达 120/s 而原始 620/s，系统已经合掉了四分之三，剩下的
+/// 密度等于一帧一个点。
+fn measure_batch(input: *mut ndk::ArkUI_UIInputEvent) -> (u32, i64) {
+    let size = arkui::input_history_size(input);
+    if size == 0 {
+        return (0, 0);
+    }
+    let last_ns = arkui::input_history_event_time(input, size - 1);
+    let first_ns = arkui::input_history_event_time(input, 0);
+    let span_ns = if last_ns > first_ns {
+        last_ns - first_ns
+    } else {
+        0
+    };
+    (size, span_ns)
+}
+/// 键事件：可选入口返回 0 表示不消费，所以只有真正消费了才调 Consume。
+fn handle_key_event(
+    raw: *mut ndk::ArkUI_NodeEvent,
+    event_type: ndk::ArkUI_NodeEventType,
+    id: &CStr,
+) -> bool {
+    let input = arkui::node_event_input(raw);
+    if input.is_null() {
+        // 无效：没有输入事件就没有键可转，后端一个字节也没收到，屏幕不会改变。
+        return false;
+    }
+    let action = arkui::input_key_type(input);
+    let code = arkui::input_key_code(input);
+    let unicode = arkui::input_unicode(input) as i32;
+    let capslock = arkui::input_capslock(input);
+    if event_type == ndk::INKSTONE_EVENT_KEY_PRE_IME {
+        // 返回值非 0 表示这条事件在输入法看到之前就被消费了。
+        let consumed = backend::key_pre_ime(id.as_ptr(), action, code, unicode, capslock);
+        if consumed != 0 {
+            arkui::input_consume(input);
+        }
+    } else {
+        backend::key_event(id.as_ptr(), action, code, unicode, capslock);
+    }
+    true
+}
+
+/// 把一次触摸位移换成滚动增量。
+///
+/// 符号按 GPUI 的约定：正值是内容向下走。手指下滑时内容跟着下滑，所以位移本身的方向就是
+/// 增量的方向，不翻。
+fn emit_touch_scroll(target: &Target, x: f32, y: f32, phase: i32) {
+    // 增量的计算要读写 touch_last_x/touch_last_y，所以在锁里做；算出来的两个数出了锁交给
+    // 后端。
+    let Some((mut dx, mut dy)) = target.with(|state| {
+        let dx = x - state.touch_last_x;
+        let dy = y - state.touch_last_y;
+        state.touch_last_x = x;
+        state.touch_last_y = y;
+        (dx, dy)
+    }) else {
+        return;
+    };
+    if dx == 0.0 && dy == 0.0 && phase != SCROLL_PHASE_END {
+        return;
+    }
+    // 滚动增量按 vp 报；换成 GPUI 的逻辑像素。
+    surface::vp_delta_to_logical(target.context, &mut dx, &mut dy);
+    let id = target.id().as_ptr();
+    backend::scroll(id, x, y, dx, dy, phase);
+}
+
+/// 按下之后、判出意图之前，这条流该不该变成滚动或者长按。两者互斥且不可逆。
+fn resolve_touch_intent(target: &Target, x: f32, y: f32) {
+    let Some(resolved) = target.with(|state| {
+        let dx = x - state.touch_start_x;
+        let dy = y - state.touch_start_y;
+        let travelled = (dx * dx + dy * dy).sqrt();
+        if travelled >= TOUCH_SCROLL_SLOP {
+            state.touch_intent = TouchIntent::Scroll;
+            state.touch_last_x = state.touch_start_x;
+            state.touch_last_y = state.touch_start_y;
+            return TouchIntent::Scroll;
+        }
+        if now_ns() - state.touch_down_ns >= TOUCH_LONG_PRESS_NS {
+            state.touch_intent = TouchIntent::Select;
+            return TouchIntent::Select;
+        }
+        TouchIntent::Unknown
+    }) else {
+        return;
+    };
+    match resolved {
+        TouchIntent::Scroll => emit_touch_scroll(target, x, y, SCROLL_PHASE_BEGIN),
+        TouchIntent::Select => {
+            let Some((start_x, start_y)) =
+                target.with(|state| (state.touch_start_x, state.touch_start_y))
+            else {
+                return;
+            };
+            let id = target.id().as_ptr();
+            backend::long_press(id, start_x, start_y);
+        }
+        TouchIntent::Unknown => {}
+    }
+}
+
+fn handle_touch_event(raw: *mut ndk::ArkUI_NodeEvent, target: Option<&Target>) -> bool {
+    let input = arkui::node_event_input(raw);
+    if input.is_null() {
+        // 无效：没有事件就没有坐标可转，后端一个字节也没收到，屏幕不会改变。
+        return false;
+    }
+    let action = arkui::input_action(input);
+    let source = arkui::input_source(input);
+    let tool = arkui::input_tool(input);
+    if is_mouse_disguised(source, tool) {
+        // 丢弃：这条流是鼠标伪装的，真正的那条走 NODE_ON_MOUSE 并自己请求帧。
+        if let Some(found) = target {
+            let held = found.with(|state| state.held).unwrap_or(false);
+            log_dropped(
+                found,
+                ndk::INKSTONE_EVENT_TOUCH,
+                action,
+                ndk::INKSTONE_INPUT_MOUSE_BUTTON_NONE,
+                tool,
+                held,
+            );
+        }
+        return false;
+    }
+    let Some(target) = target else {
+        // 没有上下文就没有地方记这条流判成了什么，按下的那几拍也无从判起。
+        return false;
+    };
+    let mut x = arkui::input_window_x(input);
+    let mut y = arkui::input_window_y(input);
+    surface::to_node_local(target.context, &mut x, &mut y);
+    if target
+        .with(|state| {
+            state.last_x = x;
+            state.last_y = y;
+        })
+        .is_none()
+    {
+        return false;
+    }
+    let id = target.id().as_ptr();
+    if action == ndk::INKSTONE_INPUT_TOUCH_ACTION_DOWN as i32 {
+        target.with(|state| {
+            state.touch_intent = TouchIntent::Unknown;
+            state.touch_start_x = x;
+            state.touch_start_y = y;
+            state.touch_last_x = x;
+            state.touch_last_y = y;
+            state.touch_down_ns = now_ns();
+            state.touch_active = true;
+        });
+        return false;
+    }
+    if action == ndk::INKSTONE_INPUT_TOUCH_ACTION_MOVE as i32 {
+        let Some(intent) = target.with(|state| state.touch_intent) else {
+            return false;
+        };
+        if intent == TouchIntent::Unknown {
+            resolve_touch_intent(target, x, y);
+            return target
+                .with(|state| state.touch_intent)
+                .unwrap_or(TouchIntent::Unknown)
+                != TouchIntent::Unknown;
+        }
+        if intent == TouchIntent::Scroll {
+            emit_touch_scroll(target, x, y, SCROLL_PHASE_UPDATE);
+            return true;
+        }
+        backend::pointer_move(id, x, y);
+        return true;
+    }
+    if action == ndk::INKSTONE_INPUT_TOUCH_ACTION_UP as i32
+        || action == ndk::INKSTONE_INPUT_TOUCH_ACTION_CANCEL as i32
+    {
+        let Some((intent, start_x, start_y)) = target.with(|state| {
+            let intent = state.touch_intent;
+            state.touch_intent = TouchIntent::Unknown;
+            state.touch_active = false;
+            (intent, state.touch_start_x, state.touch_start_y)
+        }) else {
+            return false;
+        };
+        if intent == TouchIntent::Scroll {
+            emit_touch_scroll(target, x, y, SCROLL_PHASE_END);
+            return true;
+        }
+        if intent == TouchIntent::Select {
+            backend::pointer_up(id, x, y, TOUCH_BUTTON);
+            return true;
+        }
+        // 没超过任何阈值：这是一次轻点，补一对按下与抬起。位置用按下时的那个：抬起时手指
+        // 往往已经滑开，用抬起的位置会让光标停在词的后半截。
+        backend::pointer_down(id, start_x, start_y, TOUCH_BUTTON);
+        backend::pointer_up(id, x, y, TOUCH_BUTTON);
+        return true;
+    }
+    false
+}
+
+fn handle_mouse_event(raw: *mut ndk::ArkUI_NodeEvent, target: Option<&Target>) -> bool {
+    let input = arkui::node_event_input(raw);
+    if input.is_null() {
+        // 无效：没有事件就没有坐标也没有按键可转，后端一个字节也没收到。
+        return false;
+    }
+    let action = arkui::input_action(input);
+    let button = arkui::input_mouse_button(input);
+    let tool = arkui::input_tool(input);
+    let mut x = arkui::input_window_x(input);
+    let mut y = arkui::input_window_y(input);
+    let Some(target) = target else {
+        // 没有上下文：这条事件不属于任何窗口，下面每一条路径都会丢弃它。
+        if state().mouse_report.allow() {
+            log::info(
+                log::Component::Input,
+                &format!("mouse action={action} button={button} at {x:.1},{y:.1}"),
+            );
+        }
+        return false;
+    };
+    surface::to_node_local(target.context, &mut x, &mut y);
+    // ArkUI 把这个节点的窗口里每个鼠标事件都交过来，包括指针不在其上时的事件与根本不带
+    // 按键的事件。只有在这里的一次按下才开启一条流，这条流在按键按下期间一直开着。
+    let Some((held, may_be_here)) = target.with(|state| {
+        state.last_x = x;
+        state.last_y = y;
+        (state.held, state.pointer_may_be_here())
+    }) else {
+        return false;
+    };
+    let id = target.id().as_ptr();
+    if state().mouse_report.allow() {
+        log::info(
+            log::Component::Input,
+            &format!("mouse action={action} button={button} at {x:.1},{y:.1}"),
+        );
+    }
+    if action == ndk::INKSTONE_INPUT_MOUSE_ACTION_MOVE as i32 {
+        if !may_be_here && !held {
+            // 丢弃：指针不在这个窗口上，也没有按下期间开着的流，后端没收到。
+            log_dropped(
+                target,
+                ndk::INKSTONE_EVENT_MOUSE,
+                action,
+                button,
+                tool,
+                held,
+            );
+            return false;
+        }
+        let arrival_ns = now_ns();
+        let device_ns = arkui::input_event_time(input);
+        // 量一下系统这一批合掉了多少点，只进统计，不参与派发。
+        let (history, history_span_ns) = measure_batch(input);
+        probe::record_move(probe::Move {
+            device_ns,
+            arrival_ns,
+            history,
+            history_span_ns,
+        });
+        backend::pointer_move_at(id, x, y, device_ns, arrival_ns);
+        return true;
+    }
+    if action == ndk::INKSTONE_INPUT_MOUSE_ACTION_PRESS as i32 {
+        if !may_be_here {
+            log_dropped(
+                target,
+                ndk::INKSTONE_EVENT_MOUSE,
+                action,
+                button,
+                tool,
+                held,
+            );
+            return false;
+        }
+        backend::pointer_down(id, x, y, button);
+        target.with(|state| state.held = true);
+        return true;
+    }
+    if action == ndk::INKSTONE_INPUT_MOUSE_ACTION_RELEASE as i32
+        || action == ndk::INKSTONE_INPUT_MOUSE_ACTION_CANCEL as i32
+    {
+        if !held {
+            log_dropped(
+                target,
+                ndk::INKSTONE_EVENT_MOUSE,
+                action,
+                button,
+                tool,
+                held,
+            );
+            return false;
+        }
+        backend::pointer_up(id, x, y, button);
+        target.with(|state| state.held = false);
+        return true;
+    }
+    // 本设备对不带按键的事件报 UI_MOUSE_EVENT_ACTION_UNKNOWN（0），当成按下会造出没人按过、
+    // 也从没释放过的按下。
+    log_dropped(
+        target,
+        ndk::INKSTONE_EVENT_MOUSE,
+        action,
+        button,
+        tool,
+        held,
+    );
+    false
+}
+
+fn handle_hover_event(raw: *mut ndk::ArkUI_NodeEvent, target: Option<&Target>) -> bool {
+    let Some(target) = target else {
+        return false;
+    };
+    let component = arkui::node_event_component(raw);
+    if component.is_null() {
+        return false;
+    }
+    // data[0].i32 在指针位于这个节点上方时是 1、离开后是 0。它是说明指针属于哪个窗口的
+    // 唯一报告，上面那些过滤就建在它上面；后端也收到它，应用自己的 hover 状态出自同一个
+    // 事实。
+    // SAFETY: 分量事件非空，data 是它的字段。
+    let inside = unsafe { (*component).data[0].i32_ } != 0;
+    let Some(changed) = target.with(|state| {
+        let previous = state.hovered;
+        if previous == Some(inside) {
+            return false;
+        }
+        state.hovered = Some(inside);
+        true
+    }) else {
+        return false;
+    };
+    if changed {
+        log::info(
+            log::Component::Input,
+            &format!(
+                "hover id={} inside={}",
+                target.id().to_string_lossy(),
+                if inside { 1 } else { 0 }
+            ),
+        );
+    }
+    let id = target.id().as_ptr();
+    // SAFETY: id 是 NUL 结尾的 C 字符串，活到本次调用结束。
+    send_hover(id, inside);
+    true
+}
+
+fn handle_click_event(target: Option<&Target>) -> bool {
+    // 鼠标不一定送来配对的抬起，所以用最后位置补一个。只有这条节点还持有的按下才有抬起
+    // 可配，否则会释放掉一次编辑器从没开始过的拖动。
+    let Some(target) = target else {
+        return false;
+    };
+    let Some((last_x, last_y)) = target
+        .with(|state| {
+            if !state.held {
+                return None;
+            }
+            state.held = false;
+            Some((state.last_x, state.last_y))
+        })
+        .flatten()
+    else {
+        return false;
+    };
+    let id = target.id().as_ptr();
+    backend::pointer_up(id, last_x, last_y, 0);
+    true
+}
+
+/// area change 是节点布局变化的报告：指针坐标的缓存跟着刷新，节点尺寸也报给后端，让只改
+/// 节点尺寸不改窗口矩形的路径同样能更新。它不在屏幕上留下任何改变，所以不请求帧。
+fn handle_area_change_event(target: Option<&Target>) {
+    if let Some(target) = target {
+        surface::refresh_window_position(target.context);
+        surface::report_node_size(target.context);
+    }
+}
+
+fn handle_focus_event(target: Option<&Target>, focused: bool) -> bool {
+    let Some(target) = target else {
+        log::warn(
+            log::Component::Input,
+            "a focus event carries no window id; it is dropped",
+        );
+        return false;
+    };
+    send_focus(target.id().as_ptr(), focused);
+    true
+}
+
+fn handle_axis_event(raw: *mut ndk::ArkUI_NodeEvent, target: Option<&Target>) -> bool {
+    let input = arkui::node_event_input(raw);
+    if input.is_null() {
+        // 无效：没有事件就没有增量可转，后端一个字节也没收到，屏幕不会改变。
+        return false;
+    }
+    let raw_dx = arkui::input_axis_x(input);
+    let raw_dy = arkui::input_axis_y(input);
+    if raw_dx == 0.0 && raw_dy == 0.0 {
+        return false;
+    }
+    // 系统已经把自然滚动偏好作用在增量上，但它报的符号与 GPUI 的约定相反（GPUI 正值是
+    // 内容向下），所以两种输入都要翻回来。
+    let dx = -raw_dx;
+    let dy = -raw_dy;
+    let Some(target) = target else {
+        return false;
+    };
+    let mut x = arkui::input_window_x(input);
+    let mut y = arkui::input_window_y(input);
+    surface::to_node_local(target.context, &mut x, &mut y);
+    let tool = arkui::input_tool(input);
+    let action = arkui::input_axis_action(input);
+    let phase = if action == ndk::INKSTONE_INPUT_AXIS_ACTION_BEGIN as i32 {
+        SCROLL_PHASE_BEGIN
+    } else if action == ndk::INKSTONE_INPUT_AXIS_ACTION_END as i32
+        || action == ndk::INKSTONE_INPUT_AXIS_ACTION_CANCEL as i32
+    {
+        SCROLL_PHASE_END
+    } else {
+        SCROLL_PHASE_UPDATE
+    };
+    log::info(
+        log::Component::Input,
+        &format!(
+            "axis tool={tool} action={action} dx={} dy={}",
+            (dx * 100.0) as i32,
+            (dy * 100.0) as i32
+        ),
+    );
+    // 轴的增量同样按 vp 报；换成 GPUI 的逻辑像素。
+    let mut scroll_x = dx as f32;
+    let mut scroll_y = dy as f32;
+    surface::vp_delta_to_logical(target.context, &mut scroll_x, &mut scroll_y);
+    let id = target.id().as_ptr();
+    backend::scroll(id, x, y, scroll_x, scroll_y, phase);
+    true
+}
+
+// ---- 交给 ArkUI 的两个入口 ------------------------------------------------------
+
+/// 节点事件的接收器，登记给 ArkUI。
+///
+/// SAFETY: ArkUI 保证事件只在本次回调期间有效，转交之后不再留下指针。
+pub unsafe extern "C" fn handle_node_event(event: *mut ndk::ArkUI_NodeEvent) {
+    // SAFETY: 事件由 ArkUI 交来，调用期间有效；分派那一侧只读它。
+    unsafe { dispatch_node_event(event) };
+}
+
+pub fn node_event_receiver() -> Option<unsafe extern "C" fn(*mut ndk::ArkUI_NodeEvent)> {
+    Some(handle_node_event)
+}
+
+/// 节点事件的分派。
+///
+/// SAFETY: 事件由 ArkUI 交来，只在本次调用期间有效；转交之后不再留下指针。
+unsafe fn dispatch_node_event(raw: *mut ndk::ArkUI_NodeEvent) {
+    if raw.is_null() {
+        return;
+    }
+    let event_type = arkui::node_event_type(raw);
+    let candidate = arkui::node_event_user_data(raw);
+    let target = Target::open(candidate);
+    // 只有真的把事件交给了后端的路径才置位：丢掉与无效的事件没有让任何东西改变。
+    let changes_screen = match event_type {
+        ndk::INKSTONE_EVENT_KEY_PRE_IME | ndk::INKSTONE_EVENT_KEY => match target.as_ref() {
+            Some(found) => handle_key_event(raw, event_type, found.id()),
+            None => {
+                log::warn(
+                    log::Component::Input,
+                    "a key event carries no window id; it is dropped",
+                );
+                false
+            }
+        },
+        ndk::INKSTONE_EVENT_TOUCH => handle_touch_event(raw, target.as_ref()),
+        ndk::INKSTONE_EVENT_MOUSE => handle_mouse_event(raw, target.as_ref()),
+        ndk::INKSTONE_EVENT_HOVER => handle_hover_event(raw, target.as_ref()),
+        ndk::INKSTONE_EVENT_CLICK => handle_click_event(target.as_ref()),
+        ndk::INKSTONE_EVENT_AREA_CHANGE => {
+            handle_area_change_event(target.as_ref());
+            false
+        }
+        ndk::INKSTONE_EVENT_FOCUS => handle_focus_event(target.as_ref(), true),
+        ndk::INKSTONE_EVENT_BLUR => handle_focus_event(target.as_ref(), false),
+        ndk::INKSTONE_EVENT_AXIS => handle_axis_event(raw, target.as_ref()),
+        ndk::INKSTONE_EVENT_DROP => match target.as_ref() {
+            Some(found) => drop::handle(raw, found.context),
+            None => false,
+        },
+        other => {
+            // 没有登记过的种类不转给后端，屏幕不会因此改变。
+            log::warn(
+                log::Component::Input,
+                &format!("unhandled node event type {other}"),
+            );
+            false
+        }
+    };
+    // 每个可能改变屏幕内容的都立刻请求一帧；请求被节流，所以一次点击不必等下一个刷新点。
+    if changes_screen {
+        frame::request();
+    }
+}
+
+/// 长按的超时判定，每拍 vsync 调一次，放在 tick 之前。
+pub fn check_long_press() {
+    // 这条判定跑在系统的 vsync 线程上：触摸流的状态都在 surface 表的锁里读写，后端的调用
+    // 只把事件投给平台线程，所以不必限定在 ArkUI 线程上。
+    // 到点该判成长按的那些：一次遍历处理完，出了锁再发给后端。
+    let mut resolved: Vec<(CString, f32, f32)> = Vec::new();
+    surface::for_each(|context| {
+        let Some(Some((id, start_x, start_y))) = surface::with(context, |state| {
+            // 没有触摸流在进行时不动它：抬手之后这条流已经结束，再判一次长按等于凭空补出
+            // 一次按住，而那次按下没有对应的抬起，编辑器会一直以为左键按着。
+            if !state.touch_active || state.touch_intent != TouchIntent::Unknown {
+                return None;
+            }
+            if now_ns() - state.touch_down_ns < TOUCH_LONG_PRESS_NS {
+                return None;
+            }
+            // 手指一直没动过，MOVE 不会来；到点由这里判成长按。起点用按下时的位置，抖动
+            // 可能让 last_x/last_y 走了几个像素。
+            state.touch_intent = TouchIntent::Select;
+            Some((state.id.clone(), state.touch_start_x, state.touch_start_y))
+        }) else {
+            return;
+        };
+        resolved.push((id, start_x, start_y));
+    });
+    for (id, start_x, start_y) in resolved {
+        log::info(
+            log::Component::Input,
+            &format!("long press id={}", id.to_string_lossy()),
+        );
+        backend::long_press(id.as_ptr(), start_x, start_y);
+    }
+}

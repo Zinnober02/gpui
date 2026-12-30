@@ -474,6 +474,13 @@ pub trait Platform: 'static {
     /// Supported on macOS and Windows. Other platforms ignore the override.
     fn set_window_appearance(&self, _appearance: Option<WindowAppearance>) {}
 
+    /// Sets the colour the window shows behind its content, so a window that has not
+    /// drawn yet matches the application theme instead of the platform default. Called
+    /// when the theme is determined and whenever it changes.
+    ///
+    /// Supported on OHOS. Other platforms ignore the colour.
+    fn set_window_background_color(&self, _color: Hsla) {}
+
     /// Returns the window button layout configuration when supported.
     fn button_layout(&self) -> Option<WindowButtonLayout> {
         None
@@ -1449,6 +1456,17 @@ pub trait PlatformWindow: HasWindowHandle + HasDisplayHandle {
     /// transitions are reported; the callback runs on the main thread outside
     /// of any window update.
     fn on_visibility_change(&self, callback: Box<dyn FnMut(WindowVisibility)>);
+    /// Registers the callback invoked when the user dismisses the virtual
+    /// keyboard themselves. Platforms without a virtual keyboard ignore it.
+    fn on_virtual_keyboard_hidden_by_user(&self, _callback: Box<dyn FnMut()>) {}
+    /// Asks for the virtual keyboard to be shown or hidden.
+    ///
+    /// `focus_generation` identifies the current input target: repeated focus on
+    /// the same target leaves it unchanged, and only a different target bumps it.
+    /// Without it a platform cannot tell a repeated notice from a different input
+    /// target, and the latter has to drop the old one or its candidate window
+    /// follows along.
+    fn set_virtual_keyboard_visible(&self, _visible: bool, _focus_generation: u64) {}
     fn on_hover_status_change(&self, callback: Box<dyn FnMut(bool)>);
     fn on_resize(&self, callback: Box<dyn FnMut(Size<Pixels>, f32)>);
     fn on_moved(&self, callback: Box<dyn FnMut()>);
@@ -1554,6 +1572,7 @@ pub trait PlatformWindow: HasWindowHandle + HasDisplayHandle {
     fn set_client_inset(&self, _inset: Pixels) {}
     fn set_app_id(&mut self, _app_id: &str) {}
     fn set_input_region(&self, _region: Option<&[Bounds<Pixels>]>) {}
+    fn set_safe_area_avoidance(&self, _enabled: bool) {}
 
     /// The regions of this window currently obscured or reserved by the
     /// system. Zero on platforms without such regions.
@@ -2454,6 +2473,27 @@ impl<T> AtlasTextureList<T> {
     }
 }
 
+/// Report a failed input-method call at most once every few seconds.
+///
+/// The input method keeps calling while a window is going away and every call
+/// then fails, so the point is to notice the failure without drowning the log.
+fn log_input_failure(callback: &str, error: &anyhow::Error) {
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    const INTERVAL_MS: u64 = 5_000;
+    static LAST_REPORTED: AtomicU64 = AtomicU64::new(0);
+
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|since_epoch| since_epoch.as_millis() as u64)
+        .unwrap_or_default();
+    if now.saturating_sub(LAST_REPORTED.load(Ordering::Relaxed)) < INTERVAL_MS {
+        return;
+    }
+    LAST_REPORTED.store(now, Ordering::Relaxed);
+    log::warn!("input method callback {callback} failed: {error:#}");
+}
+
 #[expect(missing_docs)]
 pub struct PlatformInputHandler {
     cx: AsyncWindowContext,
@@ -2535,13 +2575,14 @@ impl PlatformInputHandler {
     }
 
     pub fn replace_text_in_range(&mut self, replacement_range: Option<Range<usize>>, text: &str) {
-        self.cx
-            .update(|window, cx| {
-                hide_cursor_for_text_input(text, cx);
-                self.handler
-                    .replace_text_in_range(replacement_range, text, window, cx);
-            })
-            .ok();
+        let result = self.cx.update(|window, cx| {
+            hide_cursor_for_text_input(text, cx);
+            self.handler
+                .replace_text_in_range(replacement_range, text, window, cx);
+        });
+        if let Err(error) = result {
+            log_input_failure("replace_text_in_range", &error);
+        }
     }
 
     /// Commits an existing composition in response to a pointer press, without
@@ -2558,25 +2599,29 @@ impl PlatformInputHandler {
         new_text: &str,
         new_selected_range: Option<Range<usize>>,
     ) {
-        self.cx
-            .update(|window, cx| {
-                hide_cursor_for_text_input(new_text, cx);
-                self.handler.replace_and_mark_text_in_range(
-                    range_utf16,
-                    new_text,
-                    new_selected_range,
-                    window,
-                    cx,
-                )
-            })
-            .ok();
+        let result = self.cx.update(|window, cx| {
+            hide_cursor_for_text_input(new_text, cx);
+            self.handler.replace_and_mark_text_in_range(
+                range_utf16,
+                new_text,
+                new_selected_range,
+                window,
+                cx,
+            )
+        });
+        if let Err(error) = result {
+            log_input_failure("replace_and_mark_text_in_range", &error);
+        }
     }
 
     #[cfg_attr(target_os = "windows", allow(dead_code))]
     pub fn unmark_text(&mut self) {
-        self.cx
-            .update(|window, cx| self.handler.unmark_text(window, cx))
-            .ok();
+        let result = self
+            .cx
+            .update(|window, cx| self.handler.unmark_text(window, cx));
+        if let Err(error) = result {
+            log_input_failure("unmark_text", &error);
+        }
     }
 
     pub fn paste(&mut self, item: ClipboardItem) {

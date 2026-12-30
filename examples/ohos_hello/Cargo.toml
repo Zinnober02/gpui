@@ -1,0 +1,19 @@
+[package]
+name = "gpui_hello"
+version = "0.1.0"
+edition.workspace = true
+publish.workspace = true
+license = "Apache-2.0"
+
+[lints]
+workspace = true
+
+[lib]
+name = "gpui_hello"
+path = "src/gpui_hello.rs"
+crate-type = ["cdylib", "lib"]
+
+[dependencies]
+gpui.workspace = true
+gpui_platform.workspace = true
+gpui_ohos.workspace = true

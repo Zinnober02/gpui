@@ -2,7 +2,6 @@
 
 fn main() {
     println!("cargo:rerun-if-changed=build.rs");
-    println!("cargo::rustc-check-cfg=cfg(gles)");
 
     // `gpui_renderer_metal` generates its Metal shader header from this
     // crate's sources and reads this directory as `DEP_GPUI_ROOT`.

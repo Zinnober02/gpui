@@ -1,0 +1,32 @@
+[app]
+name = "GPUI Hello"
+bundle_name = "dev.inkstone.gpuihello"
+vendor = "inkstone"
+version_name = "0.1.0"
+version_code = 100000
+device_types = ["2in1"]
+cdylib = "gpui_hello"
+raw_files = []
+
+[signing]
+# 选中的签名配置名。
+config = "default"
+# 重签 HAP 的签名器可执行文件；相对路径按本文件所在目录解析。
+signer = "/path/to/hap-signer"
+
+[signing.configs.default]
+# 三份签名物料由 DevEco Studio 或 devecocli 的自动签名生成，填绝对路径或相对本文件的路径。
+store_file = "/path/to/signing/default.p12"
+cert_path = "/path/to/signing/default.cer"
+key_alias = "debugKey"
+profile = "/path/to/signing/default.p7b"
+sign_alg = "SHA256withECDSA"
+# 两个口令填 devecocli 加密后的字符串，解密要 .p12 同级的 material 目录。
+store_password = "<store password encrypted by devecocli>"
+key_password = "<key password encrypted by devecocli>"
+
+[permissions]
+"ohos.permission.SET_WINDOW_TRANSPARENT" = "window_transparent_reason"
+
+[open_with]
+types = []

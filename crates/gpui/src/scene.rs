@@ -1349,6 +1349,11 @@ impl PaintedPath {
         self.tiles.tiles().len()
     }
 
+    /// The clip rect the tiles were binned against, in device pixels.
+    pub fn content_mask(&self) -> ContentMask<ScaledPixels> {
+        self.paint.content_mask
+    }
+
     pub fn append_to(
         &self,
         paints: &mut Vec<PathPaint>,

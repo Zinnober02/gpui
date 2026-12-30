@@ -74,7 +74,7 @@ use crate::{
     AppLifecyclePhase, Asset, AssetSource, BackgroundExecutor, Bounds, ClipboardItem,
     ClipboardKind, ClipboardReadError, DispatchPhase, DisplayChanges, DisplayEvent, DisplayId,
     EventEmitter, FocusHandle, FocusId, ForegroundExecutor, Global, KeyBinding, KeyContext, Keymap,
-    Keystroke, LayoutId, Menu, MenuItem, MissingGlyph, PathPromptOptions, Pixels, Platform,
+    Hsla, Keystroke, LayoutId, Menu, MenuItem, MissingGlyph, PathPromptOptions, Pixels, Platform,
     PlatformDisplay, PlatformKeyboardLayout, PlatformKeyboardMapper, Point, PowerMode, Priority,
     PromptButton, PromptHandle, PromptLevel, Render, RenderImage, RenderablePromptHandle,
     Reservation, SharedString, Subscription, SvgRenderer, SystemNotification,
@@ -1978,6 +1978,12 @@ impl App {
     /// the system. On other platforms this is a no-op.
     pub fn set_window_appearance(&self, appearance: Option<WindowAppearance>) {
         self.platform.set_window_appearance(appearance);
+    }
+
+    /// Sets the colour the window shows behind its content; see
+    /// [`Platform::set_window_background_color`].
+    pub fn set_window_background_color(&self, color: Hsla) {
+        self.platform.set_window_background_color(color);
     }
 
     /// Returns the window button layout configuration when supported.

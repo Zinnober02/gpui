@@ -13,6 +13,11 @@ impl FocusGeneration {
     fn advance(&mut self) {
         self.0 = self.0.wrapping_add(1);
     }
+
+    /// 虚拟键盘按它区分输入目标。
+    pub(super) fn get(self) -> u64 {
+        self.0
+    }
 }
 
 pub(super) type AnyWindowFocusListener =
@@ -185,7 +190,14 @@ impl Window {
 
     /// Move focus to the element associated with the given [`FocusHandle`].
     pub fn focus(&mut self, handle: &FocusHandle, cx: &mut App) {
-        if !self.focus_enabled || self.focus == Some(handle.id) {
+        if !self.focus_enabled {
+            return;
+        }
+
+        self.virtual_keyboard_dismissed_by_user = false;
+
+        if self.focus == Some(handle.id) {
+            self.update_virtual_keyboard_visibility(cx);
             return;
         }
 
@@ -211,7 +223,27 @@ impl Window {
         }
         self.focus = None;
         self.sync_native_view_focus();
+        self.update_virtual_keyboard_visibility(cx);
         self.refresh();
+    }
+
+    /// Tells the platform whether the virtual keyboard should be up. The
+    /// platform decides what to do with it; most have no virtual keyboard.
+    pub(super) fn update_virtual_keyboard_visibility(&mut self, cx: &mut App) {
+        let has_text_input_focus =
+            self.platform_window
+                .take_input_handler()
+                .map_or(false, |mut input_handler| {
+                    let accepts = input_handler.accepts_text_input(self, cx);
+                    self.platform_window.set_input_handler(input_handler);
+                    accepts
+                });
+        let should_show = self.active.get()
+            && self.focus.is_some()
+            && has_text_input_focus
+            && !self.virtual_keyboard_dismissed_by_user;
+        self.platform_window
+            .set_virtual_keyboard_visible(should_show, self.focus_generation.get());
     }
 
     /// Blur the window and don't allow anything in it to be focused again.

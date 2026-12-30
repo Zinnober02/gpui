@@ -5,3 +5,7 @@ target/
 # Standalone workspaces derive their lockfiles from the root one with script/sync-lockfile.
 /crates/gpui_platform_web/examples/hello_web/Cargo.lock
 /website/demos/counter/Cargo.lock
+
+# 签名材料与导出的生成物
+signing-material/
+.signing-material/

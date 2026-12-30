@@ -1341,6 +1341,7 @@ pub struct Window {
     pub(crate) visibility_observers:
         SingleSubscriberSet<Box<dyn FnMut(WindowVisibility, &mut Window, &mut App) -> bool>>,
     hovered: Rc<Cell<bool>>,
+    virtual_keyboard_dismissed_by_user: bool,
     pub(crate) needs_present: Rc<Cell<bool>>,
     /// The rendered scene's [`Scene::animation_frame_interval`]. While it is
     /// `Some`, the scene must keep being presented even when nothing is redrawn.
@@ -2310,32 +2311,65 @@ impl Window {
             }
         }));
         platform_window.on_active_status_change(Box::new({
-            let mut cx = cx.to_async();
+            let cx = cx.to_async();
             move |active| {
+                let apply = |handle: &mut AnyWindowHandle,
+                             cx: &mut crate::AsyncApp,
+                             active: bool| {
+                    handle
+                        .update(cx, |_, window, cx| {
+                            window.active.set(active);
+                            #[cfg(target_os = "macos")]
+                            if active && let Some(tabs) = window.platform_window.tabbed_windows() {
+                                SystemWindowTabController::sync_tab_group(cx, tabs);
+                            }
+                            window.modifiers = window.platform_window.modifiers();
+                            window.capslock = window.platform_window.capslock();
+                            window
+                                .activation_observers
+                                .clone()
+                                .retain(|callback| callback(window, cx));
+
+                            window.bounds_changed(cx);
+                            window.update_virtual_keyboard_visibility(cx);
+                            window.refresh();
+
+                            #[cfg(target_os = "macos")]
+                            SystemWindowTabController::update_last_active(cx, window.handle.id);
+                        })
+                        .log_err();
+                };
+                // The closure runs more than once, so it clones instead of
+                // moving the captured handles out.
+                let mut cx = cx.clone();
+                let mut handle = handle.clone();
+                // OHOS reports activation from inside the frame loop, where the
+                // app is still borrowed, so this update has to be deferred for
+                // the same reason the appearance callback above is.
+                #[cfg(target_env = "ohos")]
+                {
+                    let executor = cx.foreground_executor().clone();
+                    executor
+                        .spawn(async move {
+                            apply(&mut handle, &mut cx, active);
+                        })
+                        .detach();
+                }
+                #[cfg(not(target_env = "ohos"))]
+                apply(&mut handle, &mut cx, active);
+            }
+        }));
+        platform_window.on_virtual_keyboard_hidden_by_user(Box::new({
+            let mut cx = cx.to_async();
+            move || {
                 handle
                     .update(&mut cx, |_, window, cx| {
-                        window.active.set(active);
-                        #[cfg(target_os = "macos")]
-                        if active && let Some(tabs) = window.platform_window.tabbed_windows() {
-                            SystemWindowTabController::sync_tab_group(cx, tabs);
-                        }
-                        window.modifiers = window.platform_window.modifiers();
-                        window.capslock = window.platform_window.capslock();
-                        window.pending_modifier.reset(window.modifiers);
-                        window
-                            .activation_observers
-                            .clone()
-                            .retain(|callback| callback(window, cx));
-
-                        window.bounds_changed(cx);
-                        window.refresh();
-
-                        #[cfg(target_os = "macos")]
-                        SystemWindowTabController::update_last_active(cx, window.handle.id);
+                        window.virtual_keyboard_dismissed_by_user = true;
+                        window.update_virtual_keyboard_visibility(cx);
                     })
                     .with_context(|| {
                         format!(
-                            "handling active status change for window {:?}",
+                            "handling virtual keyboard dismissal for window {:?}",
                             handle.window_id()
                         )
                     })
@@ -2511,6 +2545,7 @@ impl Window {
             visibility,
             visibility_observers: SingleSubscriberSet::new(),
             hovered,
+            virtual_keyboard_dismissed_by_user: false,
             needs_present,
             scene_animation_interval,
             input_rate_tracker,
@@ -3398,6 +3433,11 @@ impl Window {
         self.platform_window.set_client_corner_radii(radii);
     }
 
+    /// Enables or disables platform safe-area avoidance for this window at runtime.
+    pub fn set_safe_area_avoidance(&self, enabled: bool) {
+        self.platform_window.set_safe_area_avoidance(enabled);
+    }
+
     /// Returns the client_inset value by [`Self::set_client_inset`].
     pub fn client_inset(&self) -> Option<Pixels> {
         self.client_inset
@@ -3987,6 +4027,7 @@ impl Window {
             if let Some(mut input_handler) = self.rendered_frame.records.take_input_handler() {
                 let accepts_text_input = input_handler.accepts_text_input(self, cx);
                 self.platform_window.set_input_handler(input_handler);
+                self.update_virtual_keyboard_visibility(cx);
                 self.focus.filter(|_| accepts_text_input)
             } else {
                 None

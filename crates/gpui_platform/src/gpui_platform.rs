@@ -77,6 +77,8 @@ pub fn current_platform(headless: bool) -> Rc<dyn Platform> {
             gpui_platform_windows::WindowsPlatform::new(headless)
                 .expect("failed to initialize Windows platform"),
         ),
+        // OHOS reports target_os = "linux", so this arm has to come first.
+        target_env = "ohos" => gpui_ohos::current_platform(headless),
         all(
             any(target_os = "linux", target_os = "freebsd", target_os = "illumos"),
             not(target_env = "ohos")
@@ -131,7 +133,8 @@ pub fn bench_text_system() -> std::sync::Arc<dyn gpui::PlatformTextSystem> {
 #[cfg(feature = "text-system")]
 pub fn current_text_system() -> std::sync::Arc<dyn gpui::PlatformTextSystem> {
     cfg_select! {
-        target_os = "linux" => {
+        // OHOS 报告 target_os = "linux"，它用 gpui_ohos 自己的文字系统。
+        all(target_os = "linux", not(target_env = "ohos")) => {
             std::sync::Arc::new(gpui_renderer_wgpu::CosmicTextSystem::new("IBM Plex Sans"))
         }
         target_os = "windows" => {
@@ -147,6 +150,8 @@ pub fn current_text_system() -> std::sync::Arc<dyn gpui::PlatformTextSystem> {
 pub fn current_headless_renderer() -> anyhow::Result<Option<Box<dyn gpui::PlatformHeadlessRenderer>>>
 {
     cfg_select! {
+        // OHOS 报告 target_os = "linux"，这条分支要排在 linux 之前。
+        target_env = "ohos" => Ok(Some(Box::new(gpui_ohos::headless_renderer()?))),
         target_os = "macos" => Ok(Some(Box::new(
             gpui_platform_macos::metal_renderer::MetalHeadlessRenderer::new()?,
         ))),

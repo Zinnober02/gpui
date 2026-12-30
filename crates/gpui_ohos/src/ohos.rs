@@ -1,0 +1,1127 @@
+pub mod abilities;
+pub mod a11y;
+pub mod app;
+pub mod appearance;
+mod atlas;
+mod clipboard;
+mod credentials;
+mod dispatcher;
+pub mod display;
+pub mod drag_drop;
+pub mod events;
+mod frame_probe;
+pub mod fs;
+mod headless;
+pub mod input_devices;
+mod input_probe;
+mod input_queue;
+mod inputmethod;
+pub mod js;
+mod key_router;
+mod keyboard;
+pub mod napi;
+pub mod ndk;
+pub mod notifications;
+pub mod permissions;
+pub mod picker;
+pub mod platform;
+pub mod power;
+pub mod preview;
+mod probe;
+mod rate_limit;
+pub mod system_events;
+mod text_system;
+pub mod thermal;
+pub mod types;
+mod vk;
+mod window;
+pub mod window_events;
+pub mod window_ops;
+pub mod windows;
+
+use std::{
+    cell::RefCell,
+    collections::VecDeque,
+    ffi::c_void,
+    path::PathBuf,
+    rc::{Rc, Weak},
+    sync::{
+        Arc, Condvar, Mutex, OnceLock,
+        atomic::{AtomicBool, Ordering},
+    },
+    time::{Duration, Instant},
+};
+
+use futures::future::BoxFuture;
+
+pub use vk::LogFn;
+
+pub use headless::{OhosHeadlessRenderer, headless_renderer};
+
+pub use permissions::{MicrophonePermission, request_microphone as request_microphone_permission};
+
+pub fn log_line(message: &str) {
+    vk::log(message);
+}
+
+use crate::{ApplicationHandle, MouseButton, NavigationDirection, Platform};
+
+use platform::OhosPlatform;
+
+thread_local! {
+    /// 这条线程上的平台。只有 gpui-ohos 平台线程持有它，已经在平台线程上的调用据此就地执行，
+    /// 别的线程的调用走平台队列。
+    static CURRENT: RefCell<Weak<OhosPlatform>> = RefCell::new(Weak::new());
+}
+
+/// 应用可写入的目录，来自 ArkTS 的 filesDir。
+///
+/// panic hook 在发生崩溃的那个线程上写记录，这个值却由 ArkUI 线程设置，所以它必须
+/// 进程级共享：线程局部变量在另一边读出空值，记录文件永远不会出现。
+static ROOT_DIR: OnceLock<String> = OnceLock::new();
+
+pub fn set_root_dir(path: &str) {
+    match ROOT_DIR.set(path.to_string()) {
+        Ok(()) => vk::log(&format!("[gpui_ohos] root directory {path}")),
+        // 每个页面都会调一次，同一进程里重复到达同一个目录属于正常情况；
+        // 目录不同则说明两个页面认为的沙箱位置不一致，必须留下记录。
+        Err(existing) if existing.as_str() == path => {}
+        Err(existing) => vk::log(&format!(
+            "[gpui_ohos] root directory stays {existing}, ignoring {path}"
+        )),
+    }
+}
+
+pub fn root_dir() -> Option<String> {
+    ROOT_DIR.get().cloned()
+}
+
+/// 窗口的 surface 已经就绪：uiContent 此刻存在，装饰、背景探针与初始状态在这之后做。
+pub(crate) fn window_ready(id: &str) {
+    let Some(window) = windows::get(id) else {
+        return;
+    };
+    window_ops::probe_transparency(&window);
+    window_ops::dress(&window);
+    window_events::report_initial(&window);
+}
+
+/// 第一个 surface 的首帧：跑应用主入口。
+pub fn run_app_main(
+    id: &str,
+    window: *mut c_void,
+    width: u32,
+    height: u32,
+    density: f32,
+) -> i32 {
+    napi::run_app_main(id, window, width, height, density)
+}
+
+fn set_current(platform: &Rc<OhosPlatform>) {
+    CURRENT.with(|current| *current.borrow_mut() = Rc::downgrade(platform));
+}
+
+fn with_current<R>(f: impl FnOnce(&Rc<OhosPlatform>) -> R) -> Option<R> {
+    CURRENT.with(|current| current.borrow().upgrade().map(|platform| f(&platform)))
+}
+
+/// Work the host asks for is handed to the thread that owns the platform; a caller
+/// already on that thread runs it inline.
+type PlatformJob = Box<dyn FnOnce(&Rc<OhosPlatform>) + Send>;
+
+/// 队列里的一件活。
+///
+/// 移动事件单独成一类才能合并：只在队尾那条也是同一窗口的移动时替换，所以与其它作业的
+/// 先后顺序不变，丢掉的只是中间那些位置。
+pub(crate) enum Queued {
+    Job(PlatformJob),
+    Move(MoveEvent),
+}
+
+/// 一条待派发的指针移动。两个时刻只进探针，派发时用不到。
+pub(crate) struct MoveEvent {
+    id: String,
+    x: f32,
+    y: f32,
+    arrival_ns: i64,
+}
+
+pub(crate) struct PlatformQueue {
+    queued: Mutex<VecDeque<Queued>>,
+    wake: Condvar,
+}
+
+static PLATFORM_QUEUE: OnceLock<PlatformQueue> = OnceLock::new();
+
+/// A native window handle the host owns. The platform thread is the only thing that
+/// renders with it, so carrying it across the queue is sound; the pointer is never
+/// dereferenced here.
+#[derive(Clone, Copy)]
+pub(crate) struct NativeWindow(*mut c_void);
+
+unsafe impl Send for NativeWindow {}
+
+impl NativeWindow {
+    pub(crate) fn as_ptr(self) -> *mut c_void {
+        self.0
+    }
+}
+pub(crate) fn platform_queue() -> &'static PlatformQueue {
+    PLATFORM_QUEUE.get_or_init(|| PlatformQueue {
+        queued: Mutex::new(VecDeque::new()),
+        wake: Condvar::new(),
+    })
+}
+
+impl PlatformQueue {
+    fn push_job(&self, job: PlatformJob) {
+        let mut guard = self
+            .queued
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        guard.push_back(Queued::Job(job));
+        drop(guard);
+        self.wake.notify_all();
+    }
+
+    /// 投一条移动，返回它是否把队尾那条合并掉了。
+    ///
+    /// 合并掉的时候不再通知：那条已经在队里，平台线程本来就会来取。
+    fn push_move(&self, event: MoveEvent) -> bool {
+        let mut queued = self
+            .queued
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if let Some(Queued::Move(pending)) = queued.back_mut() {
+            if pending.id == event.id {
+                *pending = event;
+                return true;
+            }
+        }
+        queued.push_back(Queued::Move(event));
+        drop(queued);
+        self.wake.notify_all();
+        false
+    }
+
+    /// 唤醒循环但不交活：调用方自己设了状态，比如一个还没处理的帧请求。
+    ///
+    /// 通知与 take() 里"看完标志再睡"用同一把锁：只对着条件变量叫一声会撞上还没睡下
+    /// 的等待者，那一拍的通知就丢了，于是这一帧要等到下一次 vsync 才画出来。
+    pub(crate) fn wake(&self) {
+        let _guard = self
+            .queued
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        self.wake.notify_all();
+    }
+
+    /// 取走此刻排着的全部作业，等到第一条为止，最长 `timeout`。
+    ///
+    /// 已经记下的帧请求同样结束等待：vsync 回调大多出现在平台线程正在画帧的时候，那次通知
+    /// 没有人接，只剩这个标志。空结果只表示等超时了，不表示无事可做：帧由宿主驱动。
+    pub(crate) fn take(&self, timeout: Duration) -> Vec<Queued> {
+        let mut queued = self
+            .queued
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        while queued.is_empty() && !TICK_WANTED.load(Ordering::SeqCst) {
+            let (guard, _) = self
+                .wake
+                .wait_timeout(queued, timeout)
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            queued = guard;
+        }
+        queued.drain(..).collect()
+    }
+}
+
+/// 平台线程画帧时持有的闸门。
+///
+/// 退役的窗口在下一帧开始、画之前应用，所以退役与画帧互斥：平台线程持闸门时不会把退役
+/// 的窗口画进某一帧。平台线程持闸门期间会等 JS 线程（帧里的输入派发与定时器要读窗口
+/// 状态），而 JS 线程从不反过来等平台线程，所以这次等待总会结束。
+static PRESENT_GATE: Mutex<()> = Mutex::new(());
+
+/// Windows the host is about to release, waiting for the platform's thread to
+/// apply them inside the frame gate.
+static RETIRED_SURFACES: Mutex<Vec<String>> = Mutex::new(Vec::new());
+
+fn present_gate() -> std::sync::MutexGuard<'static, ()> {
+    // 锁中毒只可能来自持锁时的 panic，而它保护的只是一个空值：取回内层值继续画帧。
+    PRESENT_GATE
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+}
+
+fn retire_surface(id: &str) {
+    let mut retired = RETIRED_SURFACES
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    if retired.iter().any(|existing| existing == id) {
+        return;
+    }
+    retired.push(id.to_string());
+}
+
+/// Called from the platform's thread inside the frame gate.
+fn take_retired_surfaces() -> Vec<String> {
+    let mut retired = RETIRED_SURFACES
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    std::mem::take(&mut *retired)
+}
+
+pub(crate) fn post(job: impl FnOnce(&Rc<OhosPlatform>) + Send + 'static) {
+    if let Some(platform) = with_current(|platform| platform.clone()) {
+        job(&platform);
+        return;
+    }
+    platform_queue().push_job(Box::new(job));
+}
+fn new_platform() -> Rc<OhosPlatform> {
+    let platform = Rc::new(
+        OhosPlatform::new()
+            .unwrap_or_else(|error| panic!("Failed to initialize OHOS platform: {error}")),
+    );
+    set_current(&platform);
+    platform
+}
+
+/// 让应用在 `Application::run_embedded` 返回之后继续存活。
+///
+/// 平台的 run loop 由宿主驱动，`run_embedded` 返回的句柄是唯一让应用不被释放的
+/// 东西，所以它要留在平台线程上，随线程结束一起丢掉。
+pub fn retain_application(handle: ApplicationHandle) {
+    with_current(|platform| platform.retain_application(handle));
+}
+
+/// Whether the platform thread has been started. The boot entry is called from a
+/// JavaScript thread, which owns nothing, so this - not a thread local - decides
+/// whether a surface belongs to a running platform.
+static PLATFORM_STARTED: AtomicBool = AtomicBool::new(false);
+
+static TICK_WANTED: AtomicBool = AtomicBool::new(false);
+
+/// Whether the application asked to quit and the host has not been told yet.
+static QUIT_REQUESTED: AtomicBool = AtomicBool::new(false);
+
+/// Panics recovered from in the platform loop since the last reported one, and the
+/// time of that report. A frame that panics on every request would otherwise write a
+/// line per frame and bury the report that says where the trouble started.
+static RECOVERED_PANICS: Mutex<(u64, Option<Instant>)> = Mutex::new((0, None));
+
+/// 跑平台循环的一步，让其中的 panic 结束不了这个线程：宿主提出的每个请求都由它回答。
+///
+/// panic 之后状态可能停在更新中途，线程只保证继续服务队列。消息与回溯由 panic hook 写过，
+/// 这里补上出事的那个步骤。
+fn run_platform_step(stage: &str, step: impl FnOnce()) {
+    if std::panic::catch_unwind(std::panic::AssertUnwindSafe(step)).is_err() {
+        vk::log(&format!("[gpui_ohos] panic caught in {stage}; continuing"));
+        report_recovered_panic(stage);
+    }
+}
+
+fn report_recovered_panic(stage: &str) {
+    const REPORT_INTERVAL: Duration = Duration::from_secs(5);
+    let now = Instant::now();
+    let report = {
+        let mut recovered = RECOVERED_PANICS
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        recovered.0 += 1;
+        let due = match recovered.1 {
+            Some(last) => now.duration_since(last) >= REPORT_INTERVAL,
+            None => true,
+        };
+        if due {
+            let suppressed = recovered.0 - 1;
+            recovered.0 = 0;
+            recovered.1 = Some(now);
+            Some(suppressed)
+        } else {
+            None
+        }
+    };
+    let Some(suppressed) = report else {
+        return;
+    };
+    // Written after the lock is released: a panic inside the logger would poison
+    // the mutex, and every later report would end the thread this keeps alive.
+    let message = if suppressed == 0 {
+        format!("[gpui_ohos] recovered from a panic in {stage}")
+    } else {
+        format!(
+            "[gpui_ohos] recovered from a panic in {stage}; {suppressed} more were left unreported"
+        )
+    };
+    vk::log(&message);
+}
+
+/// Start the platform's own thread. Everything that touches gpui runs there, and the
+/// host only ever hands work over, so the frame loop and a window's surface outlive
+/// the JavaScript thread that asked for them.
+fn start_platform<F>(
+    id: String,
+    window: NativeWindow,
+    width: u32,
+    height: u32,
+    density: f32,
+    boot: F,
+) -> i32
+where
+    F: FnOnce(&Rc<OhosPlatform>) + Send + 'static,
+{
+    let spawned = std::thread::Builder::new()
+        .name("gpui-ohos".to_string())
+        // Zed runs deep recursion while parsing; the default stack is not enough.
+        .stack_size(16 * 1024 * 1024)
+        .spawn(move || {
+            let platform = new_platform();
+            platform.set_surface(&id, window.as_ptr(), width, height, density);
+            // 启动页撤掉之后到应用首帧之前，窗口里只有一块还没呈现过内容的 surface，
+            // 合成器显示的是黑色。先把背景色送上去，不等应用启动完成。
+            platform.present_startup_background();
+            {
+                // Starting the application draws into the surface too, and the host
+                // may release that window as soon as it exists.
+                let gate = present_gate();
+                boot(&platform);
+                platform.launch();
+                drop(gate);
+            }
+            inputmethod::attach();
+            platform.request_frames();
+            vk::log(&format!(
+                "[gpui_ohos] platform thread {:?} running, windows={}, root dir {:?}",
+                std::thread::current().id(),
+                platform.window_count(),
+                root_dir()
+            ));
+            loop {
+                // 间隔在循环顶端取：放到一帧画完之后取，循环尾部的开销就会被算进下一轮。
+                let gap = frame_probe::begin_iteration();
+                let waited_from = Instant::now();
+                let entries = platform_queue().take(Duration::from_millis(500));
+                let waited = waited_from.elapsed();
+                let queued = entries.len() as u32;
+
+                // 派发了多少条移动：与 `merged` 相对，才看得出合并省掉了几成。
+                let mut moves = 0u32;
+                let jobs_started = Instant::now();
+                for entry in entries {
+                    let started = Instant::now();
+                    match entry {
+                        Queued::Job(job) => {
+                            run_platform_step("a queued job", || job(&platform));
+                        }
+                        Queued::Move(event) => {
+                            moves += 1;
+                            run_platform_step("a pointer move", || dispatch_move(&platform, event));
+                        }
+                    }
+                    // 单件自己的耗时。`jobt` 是这一轮所有活加起来，两者一比才知道一轮里
+                    // 平均派发了几条。
+                    frame_probe::note_job(started.elapsed());
+                }
+                let jobs_took = jobs_started.elapsed();
+                // One frame per request however many arrived, and never from
+                // inside a job: a frame request made while drawing would otherwise
+                // re-enter the frame loop.
+                let mut frame_took = None;
+                if TICK_WANTED.swap(false, Ordering::SeqCst) {
+                    let frame_started = Instant::now();
+                    run_platform_step("a frame", || tick_platform(&platform));
+                    frame_took = Some(frame_started.elapsed());
+                }
+                // 帧间隔的分解。与输入探针各按一秒限频、在同一秒内，两行对着读就能分出
+                // "作业在排队"与"线程在别处"这两种看起来一样的现象。
+                frame_probe::note_iteration(gap, waited, queued, moves, jobs_took, frame_took);
+                // 分段延迟的汇总：自己按一秒限频，没有样本时一行也不打。
+                input_probe::report_if_due();
+                frame_probe::report_if_due();
+                // The queue that carried the quit has drained, so everything the
+                // shutdown queued behind it has run. Now the host can end it.
+                if QUIT_REQUESTED.swap(false, Ordering::SeqCst) {
+                    vk::log("[gpui_ohos] telling the host to quit");
+                    run_platform_step("the quit announcement", app::kill_all_processes);
+                }
+            }
+        });
+    match spawned {
+        Ok(_) => 0,
+        Err(error) => {
+            vk::log(&format!(
+                "[gpui_ohos] could not start the platform thread: {error}"
+            ));
+            1
+        }
+    }
+}
+/// gpui_platform 的入口：复用宿主已经挂了 surface 的那个平台，所以自己构造
+/// `Application` 的应用（Zed）共用同一个平台。
+pub fn current_platform(_headless: bool) -> Rc<dyn Platform> {
+    with_current(|platform| platform.clone() as Rc<dyn Platform>)
+        .unwrap_or_else(|| new_platform() as Rc<dyn Platform>)
+}
+
+/// Route panic messages somewhere we can read them: stderr is not captured in a
+/// HAP, and the application installs its own handler while starting, so the frame
+/// loop calls this again 30 ticks in to win that race.
+pub fn install_panic_hook() {
+    let previous_hook = std::panic::take_hook();
+    std::panic::set_hook(Box::new(move |info| {
+        let message = format!(
+            "[gpui_ohos] PANIC: {info}\n{:?}",
+            std::backtrace::Backtrace::force_capture()
+        );
+        vk::log(&message);
+        // 写不进去必须留下记录：记录文件不存在与写入失败看起来完全一样，
+        // 只凭文件为空无法断定有没有崩溃。下一次启动会把这份文件镜像进 hilog。
+        match root_dir() {
+            Some(root) => {
+                let path = format!("{root}/logs/panics.log");
+                match std::fs::OpenOptions::new()
+                    .create(true)
+                    .append(true)
+                    .open(&path)
+                {
+                    Ok(mut file) => {
+                        use std::io::Write;
+                        if let Err(error) = writeln!(file, "{message}") {
+                            vk::log(&format!("[gpui_ohos] could not write {path}: {error}"));
+                        }
+                    }
+                    Err(error) => vk::log(&format!("[gpui_ohos] could not open {path}: {error}")),
+                }
+            }
+            None => vk::log("[gpui_ohos] no root directory, the panic is not in panics.log"),
+        }
+        previous_hook(info);
+    }));
+}
+
+/// Attach a surface, let `run_app` build and register the application on the
+/// shared platform, then launch it and start the frame loop.
+pub fn run_app_on_surface<F>(
+    id: &str,
+    window: *mut c_void,
+    width: u32,
+    height: u32,
+    density: f32,
+    log: LogFn,
+    run_app: F,
+) -> i32
+where
+    F: FnOnce() + Send + 'static,
+{
+    vk::set_logger(log);
+    vk::log(&format!(
+        "[gpui_ohos] run_app_on_surface id={id} window={:p} {}x{} density={density:.6} scale={:.6}",
+        window,
+        width,
+        height,
+        window::logical_scale(density)
+    ));
+    install_panic_hook();
+
+    let id = id.to_string();
+    let window = NativeWindow(window);
+    // The first surface starts the application, on the platform's own thread. Later
+    // surfaces are the XComponents the host created for windows the application
+    // asked for; running the application again for one of those would open yet
+    // another window, so only the surface is attached.
+    if PLATFORM_STARTED.swap(true, Ordering::SeqCst) {
+        post(move |platform| {
+            platform.add_surface(&id, window.as_ptr(), width, height, density);
+            platform.request_frames();
+        });
+        return 0;
+    }
+    let code = start_platform(id, window, width, height, density, move |_platform| {
+        run_app()
+    });
+    if code != 0 {
+        // 平台线程没起来：标志放回去，下一次 surface 还能再试。
+        PLATFORM_STARTED.store(false, Ordering::SeqCst);
+    }
+    code
+}
+
+/// 选中路径的登记表在 `fs` 里，平台层不持有它：这一对函数指针是两边唯一的通路，方向与
+/// 文件系统桥相反，由 `zed_ohos` 在启动时装上。
+static PICKED_PATH_SINK: OnceLock<fn(PathBuf, bool)> = OnceLock::new();
+
+/// 装上选中路径的登记入口。
+pub fn set_picked_path_sink(sink: fn(PathBuf, bool)) {
+    if PICKED_PATH_SINK.set(sink).is_err() {
+        // 每个页面都会装一次，重复装上同一个入口属于正常情况；先前的入口照旧生效。
+        vk::log("[gpui_ohos] the picked path sink is already installed");
+    }
+}
+
+/// 登记宿主刚交来的一条选中路径（`is_dir` 说明它是目录）。
+///
+/// 登记表决定文件系统包装要不要把这条路径交给宿主；没有装入口就记一行错误日志，因为
+/// 丢掉一条登记会让这个目录随后按普通路径去读，报出来的是看不到文件。
+pub(crate) fn note_picked_path(path: PathBuf, is_dir: bool) {
+    match PICKED_PATH_SINK.get() {
+        Some(sink) => sink(path, is_dir),
+        None => vk::log(&format!(
+            "[gpui_ohos] no picked path sink is installed; {} is not registered",
+            path.display()
+        )),
+    }
+}
+
+/// 终端响铃的处理入口。gpui 不能依赖 audio crate，所以由应用在启动时装上。
+static BELL_HANDLER: Mutex<Option<Arc<dyn Fn() + Send + Sync>>> = Mutex::new(None);
+
+/// 装上响铃的处理入口。
+pub fn set_bell_handler(handler: Arc<dyn Fn() + Send + Sync>) {
+    *BELL_HANDLER
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(handler);
+}
+
+/// 响铃。没有装入口就记一行：静默会让「系统没有铃」与「应用把铃丢了」看起来一样。
+pub(crate) fn ring_bell() {
+    let handler = BELL_HANDLER
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .clone();
+    match handler {
+        Some(handler) => handler(),
+        None => vk::log("[gpui_ohos] play_system_bell: no bell handler is installed"),
+    }
+}
+
+/// 列一个选中的目录。
+pub fn list_picked_dir_async(
+    path: String,
+) -> BoxFuture<'static, std::io::Result<Vec<(String, bool, String)>>> {
+    fs::list_picked_dir_async(path)
+}
+
+/// 按调用方的意图打开一个选中的文件。
+pub fn open_picked_file_async(
+    path: String,
+    mode: types::OpenMode,
+) -> BoxFuture<'static, std::io::Result<i32>> {
+    fs::open_picked_file_async(path, mode)
+}
+
+/// 关掉一个描述符。
+pub fn close_picked_file_async(fd: i32) -> BoxFuture<'static, std::io::Result<()>> {
+    fs::close_picked_file_async(fd)
+}
+
+/// 读一个描述符的全部内容。
+pub fn read_picked_file_bytes_async(fd: i32) -> BoxFuture<'static, std::io::Result<Vec<u8>>> {
+    fs::read_picked_file_bytes_async(fd)
+}
+
+/// 写回一个描述符的全部内容。
+pub fn write_picked_file_bytes_async(
+    fd: i32,
+    data: Vec<u8>,
+) -> BoxFuture<'static, std::io::Result<()>> {
+    fs::write_picked_file_bytes_async(fd, data)
+}
+
+/// 建目录。
+pub fn create_picked_dir_async(path: String) -> BoxFuture<'static, std::io::Result<()>> {
+    fs::create_picked_dir_async(path)
+}
+
+/// 删一条路径。
+pub fn remove_picked_path_async(
+    path: String,
+    is_dir: bool,
+    recursive: bool,
+    ignore_if_not_exists: bool,
+) -> BoxFuture<'static, std::io::Result<()>> {
+    fs::remove_picked_path_async(path, is_dir, recursive, ignore_if_not_exists)
+}
+
+/// 改名。
+pub fn rename_picked_path_async(
+    from: String,
+    to: String,
+    overwrite: bool,
+    ignore_if_exists: bool,
+    create_parents: bool,
+) -> BoxFuture<'static, std::io::Result<()>> {
+    fs::rename_picked_path_async(from, to, overwrite, ignore_if_exists, create_parents)
+}
+
+/// 读一条路径的元数据。
+pub fn stat_picked_path_async(
+    path: String,
+    follow: bool,
+) -> BoxFuture<'static, std::io::Result<types::FileMetadata>> {
+    fs::stat_picked_path_async(path, follow)
+}
+
+/// Logical pixels per device pixel for a surface with this density.
+pub fn logical_scale(density: f32) -> f32 {
+    window::logical_scale(density)
+}
+
+/// 主屏的设备像素尺寸：显示器表报的设备像素，与显示器 bounds 的逻辑像素只差一个密度。
+pub fn primary_display_device_pixels() -> Option<(u32, u32)> {
+    display::primary_device_pixels()
+}
+
+/// 节点失去焦点时复位修饰键并通知应用。
+pub(crate) fn forget_modifiers_on_blur() {
+    forget_modifiers();
+    post(|platform| platform.dispatch_modifiers("", crate::Modifiers::default()));
+}
+pub fn surface_created(id: &str, window: *mut c_void, width: u32, height: u32, density: f32) {
+    let id = id.to_string();
+    let window = NativeWindow(window);
+    post(move |platform| {
+        vk::log(&format!(
+            "[gpui_ohos] surface_created id={id} window={:p} {}x{} density={density:.6} \
+             scale={:.6}",
+            window.as_ptr(),
+            width,
+            height,
+            window::logical_scale(density)
+        ));
+        platform.add_surface(&id, window.as_ptr(), width, height, density);
+        platform.request_frames();
+    });
+}
+
+/// The host is about to destroy a native window.
+///
+/// JS 线程只把窗口记进退役表：平台线程在下一帧开始、画之前应用它，从那一拍起不会再
+/// 有帧画到这个窗口上。退役的应用与“宿主可以释放”的确认都在平台线程一侧，JS 线程不
+/// 等平台线程。
+pub fn surface_destroyed(id: &str) {
+    let id_text = id.to_string();
+    // 平台线程自己报的销毁：它不在帧里（帧循环里没有销毁窗口的入口），直接应用。
+    if with_current(|platform| {
+        vk::log(&format!(
+            "[gpui_ohos] surface_destroyed on the platform thread: {id_text}"
+        ));
+        platform.surface_destroyed(&id_text);
+    })
+    .is_some()
+    {
+        return;
+    }
+    retire_surface(&id_text);
+    vk::log(&format!(
+        "[gpui_ohos] surface retired {id_text}: the platform thread applies the retirement \
+         before its next frame"
+    ));
+}
+
+/// 一帧的活：应用退役的窗口，推一遍输入法上下文，再画这一帧。
+fn tick_platform(platform: &Rc<OhosPlatform>) {
+    // 帧必须在这把锁里画完：拿到锁的第一件事是应用退役表，这样接下来这一帧不会画到
+    // 一个已经退役的窗口上。
+    let gate_started = Instant::now();
+    let gate = present_gate();
+    // 抢锁的时间单独记：启动那一段也拿着它，抢不到时这一拍就等在那里。
+    frame_probe::note_part(frame_probe::Part::Gate, gate_started.elapsed());
+    for id in take_retired_surfaces() {
+        platform.surface_destroyed(&id);
+        // 这一帧还没开始画，退役的窗口从此不会再被画到：宿主可以释放它了。
+        vk::log(&format!(
+            "[gpui_ohos] surface {id} retired: no frame is in flight, the host may release it"
+        ));
+    }
+    let ime_started = Instant::now();
+    // 刚绑定成功的那一拍要把上下文推一遍：前一帧的快照还停在旧会话上，而 update_context
+    // 见数据没变就不发，输入法手里于是没有文本与光标。
+    if inputmethod::take_context_request() {
+        inputmethod::forget_context();
+    }
+    if let Some(context) = platform.ime_context() {
+        inputmethod::update_context(
+            context.left,
+            context.right,
+            context.cursor_index,
+            context.anchor_index,
+            context.cursor,
+        );
+    }
+    // 输入法只在节点拿着焦点时绑定，所以焦点在别处时提的请求在这里重放。
+    inputmethod::apply(platform.node_focused_surface().as_deref());
+    frame_probe::note_part(frame_probe::Part::Ime, ime_started.elapsed());
+    let tick_started = Instant::now();
+    platform.tick();
+    frame_probe::note_part(frame_probe::Part::Tick, tick_started.elapsed());
+    drop(gate);
+}
+
+/// 应用要结束进程。这里只记下，不直接告诉宿主：发起它的那件活排干净之后才能说。
+pub(crate) fn request_quit() {
+    QUIT_REQUESTED.store(true, Ordering::SeqCst);
+    platform_queue().wake();
+}
+
+/// 有人要一帧。请求会合并：第一条唤醒循环，循环为它们全部只画一次。
+///
+/// 已经记下的请求不再叫第二次：画一帧时 `request_frames` 会再请求下一帧，若每次都
+/// 唤醒，`take()` 见的永远是「有请求待处理」，循环变成空转。
+pub(crate) fn want_tick() {
+    if TICK_WANTED.swap(true, Ordering::SeqCst) {
+        return;
+    }
+    frame_probe::note_want();
+    platform_queue().wake();
+}
+
+/// Called by the host once per refresh.
+pub fn tick() {
+    want_tick();
+}
+
+/// The NDK's own button numbers: left 1, right 2, middle 3, back 4, forward 5.
+fn map_button(button: u32) -> MouseButton {
+    match button {
+        1 => MouseButton::Left,
+        2 => MouseButton::Right,
+        3 => MouseButton::Middle,
+        4 => MouseButton::Navigate(NavigationDirection::Back),
+        5 => MouseButton::Navigate(NavigationDirection::Forward),
+        other => {
+            vk::log(&format!(
+                "[gpui_ohos] unknown mouse button {other}, treated as left"
+            ));
+            MouseButton::Left
+        }
+    }
+}
+
+// The host converts ArkUI's pointer vp coordinates into GPUI logical pixels
+// (it knows the display density and the node offset), so this is a pass-through.
+fn logical(value: f32) -> crate::Pixels {
+    crate::px(value)
+}
+
+pub fn pointer_down(id: &str, x: f32, y: f32, button: u32) {
+    let id = id.to_string();
+    post(move |platform| {
+        platform.note_pointer_surface(&id);
+        // Clicking the surface must give the XComponent ArkUI focus, otherwise its
+        // onKeyEvent never fires and non-text keys (arrows) are dropped. The request
+        // has to name the surface, or focus lands on the main window instead. A
+        // surface that already holds focus needs no request, and skipping it keeps
+        // the common case free of a synchronous call into JS.
+        let needs_focus = platform.node_focused_surface().as_deref() != Some(id.as_str());
+        if needs_focus {
+            if let Some(window) = windows::get(&id) {
+                if let Err(error) = window_ops::request_focus(&window, &id) {
+                    vk::log(&format!("[gpui_ohos] request_focus {id} failed: {error}"));
+                }
+            }
+        }
+        let targets = platform.route_targets(&id);
+        // The one line that tells input that never arrived from input that arrived
+        // and went nowhere.
+        vk::log(&format!(
+            "[gpui_ohos] pointer_down id={id} targets={}",
+            targets.len()
+        ));
+        for window in targets {
+            let position = crate::point(logical(x), logical(y));
+            // Hit testing follows the last mouse position, which a synthetic
+            // click never updates, so seed it before pressing.
+            window.pointer_move(position);
+            window.pointer_down(map_button(button), position);
+        }
+    });
+}
+
+/// 手指在 x,y 处按住超过了长按阈值。
+///
+/// 宿主报的是这件事本身，不报「这是第几击」：把一次触摸在编辑器眼里当成双击（从而
+/// 选中按住处的一个词）是这个后端的选择，次数在这里定，跨边界上只有事实。
+pub fn long_press(id: &str, x: f32, y: f32) {
+    let id = id.to_string();
+    post(move |platform| {
+        platform.note_pointer_surface(&id);
+        let targets = platform.route_targets(&id);
+        vk::log(&format!(
+            "[gpui_ohos] long_press id={id} targets={}",
+            targets.len()
+        ));
+        for window in targets {
+            let position = crate::point(logical(x), logical(y));
+            // 命中测试跟着上一次指针位置走，先把它挪过来再按下，否则选中的是上一次的位置。
+            window.pointer_move(position);
+            window.long_press(position);
+        }
+    });
+}
+
+pub fn pointer_up(id: &str, x: f32, y: f32, button: u32) {
+    let id = id.to_string();
+    post(move |platform| {
+        // 不在这里记指针目标：宿主会把指针不在的窗口的节点事件也送来，记下来就是错的窗口。
+        let button = map_button(button);
+        for window in platform.route_targets(&id) {
+            // A release with no press behind it never belonged to this window. The
+            // host hands the node events of windows the pointer is not over as
+            // well, and an unpaired release moved the editor out of a drag it had
+            // never started.
+            if window.pressed_button().is_none() {
+                vk::log(&format!("[gpui_ohos] pointer up id={id} without-press"));
+                continue;
+            }
+            window.pointer_up(button, crate::point(logical(x), logical(y)));
+        }
+    });
+}
+
+/// 一次拖出窗口的文件，写成发起拖拽要的那份条目。
+pub(crate) fn drag_entries(payload: &crate::ExternalDragPayload) -> Vec<types::DragEntry> {
+    let crate::ExternalDragPayload::Files(paths) = payload;
+    paths
+        .entries()
+        .iter()
+        .map(|(path, is_dir)| types::DragEntry {
+            path: path.to_string_lossy().into_owned(),
+            is_dir: *is_dir,
+        })
+        .collect()
+}
+
+pub fn pointer_move(id: &str, x: f32, y: f32) {
+    pointer_move_at(id, x, y, 0, 0);
+}
+
+/// 带两个时刻的移动：设备侧发生时刻与宿主收到的时刻，都是 CLOCK_MONOTONIC 的纳秒。
+///
+/// 时刻只进探针，不参与命中测试或坐标换算，缺了（0）就是不打点。分段延迟只能从这
+/// 一对时刻加上 present 的时刻算出来：宿主那一段量的是"设备采样到收到"，这里补的
+/// 是"收到到平台线程接手"和"接手到交出去"。
+pub fn pointer_move_at(id: &str, x: f32, y: f32, device_ns: i64, arrival_ns: i64) {
+    // 在调用线程上记下最新输入：它决定一帧交出去时"最新的输入已经等了多久"。
+    input_probe::note_input(device_ns);
+    let event = MoveEvent {
+        id: id.to_string(),
+        x,
+        y,
+        arrival_ns,
+    };
+    // 平台线程自己投出来的移动（合成点击里那一下）直接跑：排进队列再被取回来只会多一拍。
+    if let Some(platform) = with_current(|platform| platform.clone()) {
+        dispatch_move(&platform, event);
+        return;
+    }
+    if platform_queue().push_move(event) {
+        frame_probe::note_merged();
+    }
+}
+
+/// 派发一条指针移动。命中哪个窗口由宿主决定，见 `pointer_move_at`。
+pub(crate) fn dispatch_move(platform: &Rc<OhosPlatform>, event: MoveEvent) {
+    input_probe::note_dispatch(event.arrival_ns);
+    platform.note_pointer_surface(&event.id);
+    // 鼠标一动，隐藏的光标就回来。
+    platform.note_mouse_moved();
+    // 一秒内到达的移动可能不止一条：坐标换算只算一次，窗口可能不止一个。
+    let position = crate::point(logical(event.x), logical(event.y));
+    let targets = platform.route_targets(&event.id);
+    for window in targets {
+        window.pointer_move(position);
+    }
+}
+
+/// ArkUI axis events (mouse wheel / touchpad) are already in logical pixels.
+pub fn scroll(id: &str, x: f32, y: f32, delta_x: f32, delta_y: f32, phase: i32) {
+    let phase = match phase {
+        0 => crate::TouchPhase::Started,
+        1 => crate::TouchPhase::Moved,
+        2 => crate::TouchPhase::Ended,
+        other => {
+            vk::log(&format!(
+                "[gpui_ohos] unknown scroll phase {other}, treated as moved"
+            ));
+            crate::TouchPhase::Moved
+        }
+    };
+    // 宿主把鼠标滚轮与触摸拖拽都送到这里，两者在 GPUI 眼里都是指针滚动：触摸的
+    // 动量由 input_router 自己算，标成 Touch 会让 GPUI 再叠一层。
+    let id = id.to_string();
+    post(move |platform| {
+        platform.note_pointer_surface(&id);
+        for window in platform.route_targets(&id) {
+            window.scroll(
+                crate::point(crate::px(x), crate::px(y)),
+                crate::point(crate::px(delta_x), crate::px(delta_y)),
+                phase,
+                crate::ScrollSource::Pointer,
+            );
+        }
+    });
+}
+
+/// 光标两侧的文本与位置，供输入法上下文通知使用。
+pub(crate) struct ImeContext {
+    pub(crate) left: String,
+    pub(crate) right: String,
+    pub(crate) cursor_index: i32,
+    pub(crate) anchor_index: i32,
+    pub(crate) cursor: (f64, f64, f64, f64),
+}
+
+/// 输入法会话的当前代数。
+pub(crate) fn current_generation() -> u64 {
+    input_queue::generation()
+}
+
+/// 平台线程每拍执行队列里的输入。
+///
+/// 三条路径（按键、文本、输入法指令）在入口处按到达顺序线性化，此后不再二次乱序：
+/// 一条执行完才取下一条，执行过程中不再创建可能插队的异步任务。
+///
+/// 代际对不上的直接丢掉：那是旧会话排进来的，投到新窗口上会把文字插进用户已经离开
+/// 的地方。
+fn run_queued_input(platform: &OhosPlatform) {
+    for envelope in input_queue::drain() {
+        if envelope.generation != input_queue::generation() {
+            vk::log(&format!(
+                "[gpui_ohos] dropped input {} from generation {}",
+                envelope.sequence, envelope.generation
+            ));
+            continue;
+        }
+        match envelope.input {
+            input_queue::Input::Key {
+                window_id,
+                down,
+                code,
+                modifiers,
+                text_fallback,
+                typed,
+            } => {
+                let Some((key, character)) = ohos_key(code) else {
+                    vk::log(&format!("[gpui_ohos] unmapped key code={code}"));
+                    continue;
+                };
+                // 事件带着字符时以它为准：映射表存的是无修饰状态下的字符，Shift 会把
+                // 数字变成括号一类的符号。
+                let key_char = typed
+                    .or(character)
+                    .filter(|_| !modifiers.control && !modifiers.alt && !modifiers.platform)
+                    .map(|character| character.to_string());
+                let keystroke = crate::Keystroke {
+                    modifiers,
+                    key,
+                    key_char,
+                };
+                vk::log(&format!(
+                    "[gpui_ohos] dispatch {} {keystroke:?}",
+                    if down { "down" } else { "up" }
+                ));
+                platform.dispatch_key(&window_id, down, keystroke, text_fallback);
+            }
+            input_queue::Input::Text { window_id, text } => {
+                platform.dispatch_text(&window_id, &text);
+            }
+            input_queue::Input::Modifiers { window_id } => {
+                platform.dispatch_modifiers(&window_id, modifiers());
+            }
+            input_queue::Input::Ime { command } => {
+                platform.handle_ime(command);
+            }
+            input_queue::Input::ImeFor { window_id, command } => {
+                platform.handle_ime_for(&window_id, command);
+            }
+        }
+    }
+}
+
+/// 当前的修饰键状态。
+pub(crate) fn modifiers() -> crate::Modifiers {
+    key_router::modifiers()
+}
+
+/// 焦点离开时丢掉累积的修饰键与被截走的键。
+pub(crate) fn forget_modifiers() {
+    key_router::forget();
+}
+
+/// 第一次分发。返回值表示这次事件是否被应用截走。
+///
+/// 归属判定全在 `key_router` 里，这里只把决定转成那个模块的两种入口。
+pub fn key_pre_ime(id: &str, action: i32, code: i32, unicode: i32, capslock: bool) -> bool {
+    key_router::pre_ime(id, action, code, unicode, current_generation(), capslock)
+}
+
+/// 第三次分发。收到的键直接交给 GPUI。
+///
+/// 不区分命令键与字符键：交给上游之后，它自己完成「先匹配绑定、再插入文本」的顺序。
+/// 这里额外按文本插入会与那条路径重复。
+pub fn key_event(id: &str, action: i32, code: i32, _unicode: i32, capslock: bool) {
+    key_router::post_ime(id, action, code, current_generation(), capslock);
+}
+
+/// Map an OHOS key code to a GPUI key name and the character it types.
+fn ohos_key(code: i32) -> Option<(String, Option<char>)> {
+    Some(match code {
+        2103..=2112 => {
+            let ch = (b'0' + (code - 2103) as u8) as char;
+            (ch.to_string(), Some(ch))
+        }
+        // 小键盘的运算符、点、逗号、等号与括号。它们按普通字符处理，与主键盘上的同一个
+        // 字符等价：按键表里没有对应条目，字符走补投文本那条路进应用。
+        2113 => ("/".to_string(), Some('/')),
+        2114 => ("*".to_string(), Some('*')),
+        2115 => ("-".to_string(), Some('-')),
+        2116 => ("+".to_string(), Some('+')),
+        2117 => (".".to_string(), Some('.')),
+        2118 => (",".to_string(), Some(',')),
+        2120 => ("=".to_string(), Some('=')),
+        2121 => ("(".to_string(), Some('(')),
+        2122 => (")".to_string(), Some(')')),
+        2000..=2009 => {
+            let ch = (b'0' + (code - 2000) as u8) as char;
+            (ch.to_string(), Some(ch))
+        }
+        2017..=2042 => {
+            let ch = (b'a' + (code - 2017) as u8) as char;
+            (ch.to_string(), Some(ch))
+        }
+        2012 => ("up".to_string(), None),
+        2013 => ("down".to_string(), None),
+        2014 => ("left".to_string(), None),
+        2015 => ("right".to_string(), None),
+        2043 => (",".to_string(), Some(',')),
+        2044 => (".".to_string(), Some('.')),
+        2049 => ("tab".to_string(), None),
+        2050 => ("space".to_string(), Some(' ')),
+        2054 => ("enter".to_string(), None),
+        // 小键盘回车是另一个键码，没有它按小键盘回车什么也不会发生。
+        2119 => ("enter".to_string(), None),
+        2055 => ("backspace".to_string(), None),
+        2056 => ("\u{60}".to_string(), Some('\u{60}')),
+        2057 => ("-".to_string(), Some('-')),
+        2058 => ("=".to_string(), Some('=')),
+        2059 => ("[".to_string(), Some('[')),
+        2060 => ("]".to_string(), Some(']')),
+        2061 => ("\\".to_string(), Some('\\')),
+        2062 => (";".to_string(), Some(';')),
+        2063 => ("'".to_string(), Some('\'')),
+        2064 => ("/".to_string(), Some('/')),
+        2065 => ("@".to_string(), Some('@')),
+        2066 => ("+".to_string(), Some('+')),
+        2068 => ("pageup".to_string(), None),
+        2069 => ("pagedown".to_string(), None),
+        2070 => ("escape".to_string(), None),
+        2071 => ("delete".to_string(), None),
+        2081 => ("home".to_string(), None),
+        2082 => ("end".to_string(), None),
+        2083 => ("insert".to_string(), None),
+        2090..=2101 => (format!("f{}", code - 2089), None),
+        _ => return None,
+    })
+}

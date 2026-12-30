@@ -1,0 +1,20 @@
+{
+  "string": [
+    {
+      "name": "window_transparent_reason",
+      "value": "Makes the window background transparent so the desktop shows through."
+    },
+    {
+      "name": "module_desc",
+      "value": "The HarmonyOS host module of the GPUI hello example."
+    },
+    {
+      "name": "EntryAbility_desc",
+      "value": "The window of the GPUI hello example."
+    },
+    {
+      "name": "EntryAbility_label",
+      "value": "GPUI Hello"
+    }
+  ]
+}
